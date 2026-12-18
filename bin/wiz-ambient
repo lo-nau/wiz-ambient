@@ -1,0 +1,1236 @@
+#!/usr/bin/env python3
+"""CLI and ambient-light automation daemon for local WiZ bulbs and plugs."""
+
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+import ipaddress
+import json
+import os
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+WIZ_PORT = 38899
+REQUEST_ATTEMPTS = 3
+REQUEST_TIMEOUT_SEC = 1.0
+DISCOVER_WAIT_SEC = 3.0
+DEVICE_REFRESH_INTERVAL_SEC = 60.0
+ALS_DEVICE_NAME = "aop-sensors-als"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "devices": [],
+    "on_below": 40,
+    "off_above": 250,
+    "poll_seconds": 10,
+    "sustain_samples": 6,
+    "min_on_minutes": 10,
+    "manual_hold_minutes": 60,
+    "bulb_dimming": 80,
+    "internal_monitor": "",
+    "quiet_hours_enabled": True,
+    "quiet_hours_start": "23:00",
+    "quiet_hours_end": "07:00",
+}
+
+DEFAULT_CONTROL: dict[str, Any] = {
+    "auto": True,
+    "manual_hold_until": 0,
+}
+
+
+def config_dir() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(base) / "wiz-ambient"
+
+
+def state_dir() -> Path:
+    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
+    return Path(base) / "wiz-ambient"
+
+
+def config_path() -> Path:
+    return config_dir() / "config.json"
+
+
+def control_path() -> Path:
+    return state_dir() / "control.json"
+
+
+def state_path() -> Path:
+    return state_dir() / "state.json"
+
+
+def atomic_write_json(path: Path, data: Any) -> None:
+    """Atomically write JSON data via a temp file in the same directory."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_json(path: Path, default: Any) -> Any:
+    """Read JSON file or return a copy of default on missing/invalid data."""
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return json.loads(json.dumps(default))
+
+
+def load_config() -> dict[str, Any]:
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))
+    raw = read_json(config_path(), {})
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            cfg[key] = value
+    if not isinstance(cfg.get("devices"), list):
+        cfg["devices"] = []
+    return cfg
+
+
+def load_control() -> dict[str, Any]:
+    ctrl = json.loads(json.dumps(DEFAULT_CONTROL))
+    raw = read_json(control_path(), {})
+    if isinstance(raw, dict):
+        if "auto" in raw:
+            ctrl["auto"] = bool(raw["auto"])
+        if "manual_hold_until" in raw:
+            try:
+                ctrl["manual_hold_until"] = float(raw["manual_hold_until"])
+            except (TypeError, ValueError):
+                ctrl["manual_hold_until"] = 0
+    return ctrl
+
+
+def save_control(ctrl: dict[str, Any]) -> None:
+    atomic_write_json(control_path(), ctrl)
+
+
+def find_als_path() -> Path | None:
+    """Locate the iio illuminance sysfs file, preferring aop-sensors-als."""
+    iio_root = Path("/sys/bus/iio/devices")
+    if not iio_root.exists():
+        return None
+    fallback: Path | None = None
+    for dev in sorted(iio_root.iterdir()):
+        name_file = dev / "name"
+        illum_file = dev / "in_illuminance_input"
+        if not illum_file.exists():
+            continue
+        if fallback is None:
+            fallback = illum_file
+        try:
+            if name_file.read_text(encoding="utf-8").strip() == ALS_DEVICE_NAME:
+                return illum_file
+        except OSError:
+            continue
+    return fallback
+
+
+def read_lux() -> float:
+    """Read current ambient illuminance in lux from sysfs."""
+    als_file = find_als_path()
+    if als_file is None:
+        raise RuntimeError(f"Ambient light sensor '{ALS_DEVICE_NAME}' not found in /sys/bus/iio/devices")
+    raw = als_file.read_text(encoding="utf-8").strip()
+    return float(raw)
+
+
+def get_lan_addresses() -> tuple[str | None, str]:
+    """Find (local_ip, broadcast_ip) of first non-lo interface with brd, else (None, 255.255.255.255)."""
+    try:
+        proc = subprocess.run(
+            ["ip", "-4", "-o", "addr"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                ifname = parts[1]
+                if ifname == "lo":
+                    continue
+                if "brd" in parts and "inet" in parts:
+                    inet_idx = parts.index("inet")
+                    brd_idx = parts.index("brd")
+                    if inet_idx + 1 < len(parts) and brd_idx + 1 < len(parts):
+                        local_ip = parts[inet_idx + 1].split("/")[0]
+                        return local_ip, parts[brd_idx + 1]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None, "255.255.255.255"
+
+
+def unicast_sweep_discover(local_ip: str) -> dict[str, dict[str, Any]]:
+    """Fallback unicast sweep of the /24 subnet when broadcast replies are dropped."""
+    network = ipaddress.IPv4Network(f"{local_ip}/24", strict=False)
+    payload = json.dumps({"method": "getPilot", "params": {}}).encode("utf-8")
+    hosts = [str(ip) for ip in network.hosts() if str(ip) != local_ip]
+
+    def probe(ip: str) -> dict[str, Any] | None:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(1.5)
+            for _ in range(2):
+                sock.sendto(payload, (ip, WIZ_PORT))
+                try:
+                    raw, _ = sock.recvfrom(4096)
+                    msg = json.loads(raw.decode("utf-8"))
+                except (socket.timeout, UnicodeDecodeError, json.JSONDecodeError):
+                    continue
+                result = msg.get("result") if isinstance(msg, dict) else None
+                if isinstance(result, dict):
+                    mac = str(result.get("mac", "")).lower().strip()
+                    if mac:
+                        return {
+                            "mac": mac,
+                            "ip": ip,
+                            "on": bool(result.get("state", False)),
+                            "dimming": result.get("dimming"),
+                        }
+        except OSError:
+            pass
+        finally:
+            sock.close()
+        return None
+
+    found: dict[str, dict[str, Any]] = {}
+    with ThreadPoolExecutor(max_workers=64) as pool:
+        for item in pool.map(probe, hosts):
+            if item and item["mac"] not in found:
+                found[item["mac"]] = item
+    return found
+
+
+def wiz_udp_request(ip: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Send one JSON-RPC UDP request to a WiZ device with retries using fresh sockets."""
+    data = json.dumps(payload).encode("utf-8")
+    for _ in range(REQUEST_ATTEMPTS):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(REQUEST_TIMEOUT_SEC)
+            sock.sendto(data, (ip, WIZ_PORT))
+            resp_bytes, _ = sock.recvfrom(4096)
+            resp = json.loads(resp_bytes.decode("utf-8"))
+            if isinstance(resp, dict):
+                return resp
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        finally:
+            sock.close()
+    return None
+
+
+def wiz_get_pilot(ip: str) -> dict[str, Any] | None:
+    resp = wiz_udp_request(ip, {"method": "getPilot", "params": {}})
+    if resp and isinstance(resp.get("result"), dict):
+        return resp["result"]
+    return None
+
+
+def wiz_get_system_config(ip: str) -> dict[str, Any] | None:
+    resp = wiz_udp_request(ip, {"method": "getSystemConfig", "params": {}})
+    if resp and isinstance(resp.get("result"), dict):
+        return resp["result"]
+    return None
+
+
+def wiz_set_pilot(ip: str, device_type: str, on: bool, bulb_dimming: int) -> bool:
+    params: dict[str, Any] = {"state": bool(on)}
+    if on and device_type != "plug":
+        dim = max(10, min(100, int(bulb_dimming)))
+        params["dimming"] = dim
+    resp = wiz_udp_request(ip, {"method": "setPilot", "params": params})
+    if resp and isinstance(resp.get("result"), dict):
+        return bool(resp["result"].get("success", True))
+    return False
+
+
+def broadcast_discover() -> list[dict[str, Any]]:
+    """Broadcast getPilot on local subnet, falling back to /24 unicast sweep."""
+    local_ip, brd = get_lan_addresses()
+    payload = json.dumps({"method": "getPilot", "params": {}}).encode("utf-8")
+    found_by_mac: dict[str, dict[str, Any]] = {}
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(0.25)
+        sock.bind(("", 0))
+        deadline = time.monotonic() + DISCOVER_WAIT_SEC
+        sock.sendto(payload, (brd, WIZ_PORT))
+        second_sent = False
+        while time.monotonic() < deadline:
+            if not second_sent and (deadline - time.monotonic()) <= (DISCOVER_WAIT_SEC - 1.0):
+                try:
+                    sock.sendto(payload, (brd, WIZ_PORT))
+                except OSError:
+                    pass
+                second_sent = True
+            try:
+                raw, addr = sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            result = msg.get("result") if isinstance(msg, dict) else None
+            if not isinstance(result, dict):
+                continue
+            mac = str(result.get("mac", "")).lower().strip()
+            ip = addr[0]
+            if not mac:
+                continue
+            if mac not in found_by_mac:
+                found_by_mac[mac] = {
+                    "mac": mac,
+                    "ip": ip,
+                    "on": bool(result.get("state", False)),
+                    "dimming": result.get("dimming"),
+                }
+    finally:
+        sock.close()
+
+    if not found_by_mac and local_ip:
+        found_by_mac = unicast_sweep_discover(local_ip)
+
+    devices: list[dict[str, Any]] = []
+    for mac, info in sorted(found_by_mac.items(), key=lambda kv: kv[1]["ip"]):
+        sys_cfg = wiz_get_system_config(info["ip"]) or {}
+        module_name = str(sys_cfg.get("moduleName", ""))
+        dev_type = "plug" if "SOCKET" in module_name.upper() else "bulb"
+        devices.append(
+            {
+                "mac": mac,
+                "ip": info["ip"],
+                "type": dev_type,
+                "moduleName": module_name,
+                "on": info["on"],
+            }
+        )
+    return devices
+
+
+def next_auto_name(dev_type: str, used_names: set[str]) -> str:
+    idx = 1
+    while True:
+        candidate = f"{dev_type}{idx}"
+        if candidate not in used_names:
+            used_names.add(candidate)
+            return candidate
+        idx += 1
+
+
+def merge_discovered_devices(cfg: dict[str, Any], discovered: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge discovered devices into cfg['devices'] by MAC, preserving names."""
+    existing_by_mac: dict[str, dict[str, Any]] = {}
+    for d in cfg.get("devices", []):
+        mac = str(d.get("mac", "")).lower().strip()
+        if mac:
+            existing_by_mac[mac] = d
+
+    used_names: set[str] = {
+        str(d.get("name", "")).strip()
+        for d in cfg.get("devices", [])
+        if str(d.get("name", "")).strip()
+    }
+
+    for dev in discovered:
+        mac = dev["mac"]
+        if mac in existing_by_mac:
+            entry = existing_by_mac[mac]
+            entry["ip"] = dev["ip"]
+            entry["type"] = dev["type"]
+            if not entry.get("name"):
+                entry["name"] = next_auto_name(dev["type"], used_names)
+            if "enabled" not in entry:
+                entry["enabled"] = True
+        else:
+            name = next_auto_name(dev["type"], used_names)
+            new_entry = {
+                "name": name,
+                "mac": mac,
+                "ip": dev["ip"],
+                "type": dev["type"],
+                "enabled": True,
+            }
+            cfg["devices"].append(new_entry)
+            existing_by_mac[mac] = new_entry
+
+    return cfg["devices"]
+
+
+def get_hypr_monitors() -> list[dict[str, Any]] | None:
+    """Query Hyprland monitors JSON, or None if unavailable."""
+    try:
+        proc = subprocess.run(
+            ["hyprctl", "monitors", "all", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        data = json.loads(proc.stdout)
+        if isinstance(data, list):
+            return data
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        pass
+    return None
+
+
+def detect_internal_monitor(monitors: list[dict[str, Any]] | None = None) -> str:
+    """Identify the internal laptop panel from hyprctl monitors."""
+    if monitors is None:
+        monitors = get_hypr_monitors()
+    if not monitors:
+        return ""
+    for prefix in ("eDP-", "LVDS-", "DSI-"):
+        for mon in monitors:
+            name = str(mon.get("name", ""))
+            if name.startswith(prefix):
+                return name
+    return str(monitors[0].get("name", ""))
+
+
+def check_internal_display_active(cfg: dict[str, Any]) -> tuple[bool, str]:
+    """Return (active, paused_reason) for the laptop's internal display."""
+    monitors = get_hypr_monitors()
+    if monitors is None:
+        return False, "hyprctl_unavailable"
+
+    target = str(cfg.get("internal_monitor") or "").strip()
+    if not target:
+        target = detect_internal_monitor(monitors)
+        if target:
+            cfg["internal_monitor"] = target
+            atomic_write_json(config_path(), cfg)
+
+    if not target:
+        return False, "display_missing"
+
+    for mon in monitors:
+        if mon.get("name") == target:
+            if mon.get("disabled", False):
+                return False, "display_disabled"
+            if not mon.get("dpmsStatus", True):
+                return False, "display_dpms_off"
+            return True, ""
+
+    return False, "display_missing"
+
+
+def recover_device_ips(cfg: dict[str, Any]) -> bool:
+    """Rediscover devices and update any changed IPs by MAC. Returns True if any IP changed."""
+    discovered = broadcast_discover()
+    by_mac = {d["mac"]: d["ip"] for d in discovered}
+    changed = False
+    for dev in cfg.get("devices", []):
+        mac = str(dev.get("mac", "")).lower().strip()
+        if mac in by_mac and dev.get("ip") != by_mac[mac]:
+            dev["ip"] = by_mac[mac]
+            changed = True
+    if changed:
+        atomic_write_json(config_path(), cfg)
+    return changed
+
+
+def query_devices(cfg: dict[str, Any], allow_recover: bool = True) -> list[dict[str, Any]]:
+    """Query getPilot for all configured devices, recovering IPs once if unreachable."""
+    results: list[dict[str, Any]] = []
+    any_unreachable = False
+
+    for dev in cfg.get("devices", []):
+        ip = str(dev.get("ip", ""))
+        mac = str(dev.get("mac", "")).lower().strip()
+        pilot = wiz_get_pilot(ip) if ip else None
+        if pilot is None:
+            any_unreachable = True
+            results.append(
+                {
+                    "name": dev.get("name", "unknown"),
+                    "mac": mac,
+                    "type": dev.get("type", "bulb"),
+                    "on": False,
+                    "reachable": False,
+                }
+            )
+        else:
+            results.append(
+                {
+                    "name": dev.get("name", "unknown"),
+                    "mac": mac,
+                    "type": dev.get("type", "bulb"),
+                    "on": bool(pilot.get("state", False)),
+                    "reachable": True,
+                }
+            )
+
+    if any_unreachable and allow_recover and cfg.get("devices"):
+        if recover_device_ips(cfg):
+            return query_devices(cfg, allow_recover=False)
+
+    return results
+
+
+def set_enabled_devices(cfg: dict[str, Any], target_on: bool, allow_recover: bool = True) -> list[dict[str, Any]]:
+    """Turn all enabled devices on or off, with single-shot IP recovery on failure."""
+    bulb_dimming = int(cfg.get("bulb_dimming", 80))
+    any_failed = False
+    statuses: list[dict[str, Any]] = []
+
+    for dev in cfg.get("devices", []):
+        mac = str(dev.get("mac", "")).lower().strip()
+        if not dev.get("enabled", True):
+            pilot = wiz_get_pilot(str(dev.get("ip", ""))) if dev.get("ip") else None
+            statuses.append(
+                {
+                    "name": dev.get("name", "unknown"),
+                    "mac": mac,
+                    "type": dev.get("type", "bulb"),
+                    "on": bool(pilot.get("state", False)) if pilot else False,
+                    "reachable": pilot is not None,
+                }
+            )
+            continue
+
+        ip = str(dev.get("ip", ""))
+        dev_type = str(dev.get("type", "bulb"))
+        ok = wiz_set_pilot(ip, dev_type, target_on, bulb_dimming) if ip else False
+        if not ok:
+            any_failed = True
+        statuses.append(
+            {
+                "name": dev.get("name", "unknown"),
+                "mac": mac,
+                "type": dev_type,
+                "on": target_on if ok else False,
+                "reachable": ok,
+            }
+        )
+
+    if any_failed and allow_recover and cfg.get("devices"):
+        if recover_device_ips(cfg):
+            return set_enabled_devices(cfg, target_on, allow_recover=False)
+
+    return statuses
+
+
+def find_config_device(cfg: dict[str, Any], identifier: str) -> dict[str, Any] | None:
+    """Locate a configured device by MAC (with or without colons) or exact name."""
+    norm_mac = identifier.lower().replace(":", "").strip()
+    for dev in cfg.get("devices", []):
+        dev_mac = str(dev.get("mac", "")).lower().replace(":", "").strip()
+        if norm_mac and dev_mac == norm_mac:
+            return dev
+    for dev in cfg.get("devices", []):
+        if str(dev.get("name", "")) == identifier:
+            return dev
+    return None
+
+
+def sync_devices_with_config(cfg: dict[str, Any], current_devices: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return device status list ordered/named per cfg while preserving cached on/reachable."""
+    by_mac: dict[str, dict[str, Any]] = {}
+    by_name: dict[str, dict[str, Any]] = {}
+    for item in current_devices:
+        if not isinstance(item, dict):
+            continue
+        mac = str(item.get("mac", "")).lower().strip()
+        if mac:
+            by_mac[mac] = item
+        name = str(item.get("name", ""))
+        if name:
+            by_name[name] = item
+
+    synced: list[dict[str, Any]] = []
+    for dev in cfg.get("devices", []):
+        mac = str(dev.get("mac", "")).lower().strip()
+        name = str(dev.get("name", "unknown"))
+        prev = by_mac.get(mac) or by_name.get(name)
+        synced.append(
+            {
+                "name": name,
+                "mac": mac,
+                "type": str(dev.get("type", "bulb")),
+                "on": bool(prev.get("on", False)) if prev else False,
+                "reachable": bool(prev.get("reachable", True)) if prev else False,
+            }
+        )
+    return synced
+
+
+def parse_hhmm(value: str) -> int | None:
+    """Parse 'HH:MM' into minutes since midnight (0..1439), or None if invalid."""
+    parts = str(value or "").strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+    except ValueError:
+        return None
+    if 0 <= hour <= 23 and 0 <= minute <= 59:
+        return hour * 60 + minute
+    return None
+
+
+def format_hhmm(minutes: int) -> str:
+    return f"{minutes // 60:02d}:{minutes % 60:02d}"
+
+
+def is_quiet_hours(cfg: dict[str, Any], now: float) -> bool:
+    """Return True if quiet hours are enabled and current local time falls inside them."""
+    if not cfg.get("quiet_hours_enabled", False):
+        return False
+    start = parse_hhmm(str(cfg.get("quiet_hours_start", "23:00")))
+    end = parse_hhmm(str(cfg.get("quiet_hours_end", "07:00")))
+    if start is None or end is None or start == end:
+        return False
+    lt = time.localtime(now)
+    current = lt.tm_hour * 60 + lt.tm_min
+    if start > end:
+        return current >= start or current < end
+    return start <= current < end
+
+
+def compute_paused_reason(cfg: dict[str, Any], ctrl: dict[str, Any], now: float) -> str:
+    active, display_reason = check_internal_display_active(cfg)
+    if not active:
+        return display_reason
+    if not ctrl.get("auto", True):
+        return "auto_off"
+    if is_quiet_hours(cfg, now):
+        return "quiet_hours"
+    if now < float(ctrl.get("manual_hold_until", 0)):
+        return "manual_hold"
+    return ""
+
+
+def build_state_payload(
+    cfg: dict[str, Any],
+    ctrl: dict[str, Any],
+    lux: float | None,
+    ambient_estimate: float | None,
+    light_delta: float,
+    devices: list[dict[str, Any]],
+    paused_reason: str,
+    now: float,
+) -> dict[str, Any]:
+    lights_on = any(d.get("on", False) for d in devices if d.get("reachable", False))
+    return {
+        "lux": round(lux, 2) if lux is not None else None,
+        "ambient_estimate": round(ambient_estimate, 2) if ambient_estimate is not None else None,
+        "light_delta": round(light_delta, 2),
+        "lights_on": lights_on,
+        "auto": bool(ctrl.get("auto", True)),
+        "manual_hold_until": float(ctrl.get("manual_hold_until", 0)),
+        "paused_reason": paused_reason,
+        "on_below": cfg.get("on_below", 40),
+        "off_above": cfg.get("off_above", 250),
+        "quiet_hours_enabled": bool(cfg.get("quiet_hours_enabled", False)),
+        "quiet_hours_start": str(cfg.get("quiet_hours_start", "23:00")),
+        "quiet_hours_end": str(cfg.get("quiet_hours_end", "07:00")),
+        "devices": devices,
+        "updated": round(now, 3),
+    }
+
+
+def refresh_state_file(
+    cfg: dict[str, Any],
+    ctrl: dict[str, Any],
+    devices: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Update state.json from CLI commands while preserving light_delta."""
+    now = time.time()
+    prev = read_json(state_path(), {})
+    light_delta = float(prev.get("light_delta", 0.0)) if isinstance(prev, dict) else 0.0
+
+    try:
+        lux: float | None = read_lux()
+    except RuntimeError:
+        lux = prev.get("lux") if isinstance(prev, dict) else None
+
+    if devices is None:
+        devices = query_devices(cfg)
+
+    lights_on = any(d.get("on", False) for d in devices if d.get("reachable", False))
+    if lux is not None:
+        ambient_estimate: float | None = max(0.0, lux - light_delta) if lights_on else lux
+    else:
+        ambient_estimate = None
+
+    paused_reason = compute_paused_reason(cfg, ctrl, now)
+    payload = build_state_payload(cfg, ctrl, lux, ambient_estimate, light_delta, devices, paused_reason, now)
+    atomic_write_json(state_path(), payload)
+    return payload
+
+
+def cmd_discover() -> int:
+    cfg = load_config()
+    if not cfg.get("internal_monitor"):
+        mon = detect_internal_monitor()
+        if mon:
+            cfg["internal_monitor"] = mon
+
+    discovered = broadcast_discover()
+    if not discovered:
+        print("No WiZ devices found on the local network.")
+        print("Check that 'Allow local communication' is enabled in the WiZ app (Settings -> Security / Privacy)")
+        print("and that this laptop is on the same Wi-Fi/subnet as the devices.")
+        atomic_write_json(config_path(), cfg)
+        return 1
+
+    merge_discovered_devices(cfg, discovered)
+    atomic_write_json(config_path(), cfg)
+
+    by_mac = {d["mac"]: d for d in discovered}
+    print(f"{'NAME':<12} {'TYPE':<6} {'IP':<16} {'MAC':<14} {'STATE':<6} {'MODULE'}")
+    for entry in cfg["devices"]:
+        mac = str(entry.get("mac", "")).lower()
+        info = by_mac.get(mac)
+        state_str = ("ON" if info["on"] else "OFF") if info else "?"
+        mod = info.get("moduleName", "") if info else ""
+        print(
+            f"{entry.get('name', ''):<12} "
+            f"{entry.get('type', ''):<6} "
+            f"{entry.get('ip', ''):<16} "
+            f"{mac:<14} "
+            f"{state_str:<6} "
+            f"{mod}"
+        )
+
+    print(f"\nSaved {len(cfg['devices'])} device(s) to {config_path()}")
+    return 0
+
+
+def cmd_power(action: str) -> int:
+    cfg = load_config()
+    ctrl = load_control()
+    if not cfg.get("devices"):
+        print("No devices configured. Run 'wiz-ambient discover' first.", file=sys.stderr)
+        return 1
+
+    if action == "on":
+        target_on = True
+    elif action == "off":
+        target_on = False
+    elif action == "toggle":
+        current = query_devices(cfg)
+        enabled_names = {d.get("name") for d in cfg["devices"] if d.get("enabled", True)}
+        any_on = any(d["on"] for d in current if d["name"] in enabled_names and d["reachable"])
+        target_on = not any_on
+    else:
+        print(f"Unknown action: {action}", file=sys.stderr)
+        return 1
+
+    statuses = set_enabled_devices(cfg, target_on)
+    hold_min = float(cfg.get("manual_hold_minutes", 60))
+    ctrl["manual_hold_until"] = time.time() + hold_min * 60.0
+    save_control(ctrl)
+
+    state = refresh_state_file(cfg, ctrl, devices=statuses)
+    reachable_count = sum(1 for d in statuses if d["reachable"])
+    print(f"Turned {'ON' if target_on else 'OFF'} ({reachable_count}/{len(statuses)} reachable). Manual hold for {int(hold_min)}m.")
+    if state.get("lights_on") is not None and reachable_count == 0:
+        return 1
+    return 0
+
+
+def cmd_auto(mode: str) -> int:
+    cfg = load_config()
+    ctrl = load_control()
+    if mode == "on":
+        ctrl["auto"] = True
+        ctrl["manual_hold_until"] = 0
+    elif mode == "off":
+        ctrl["auto"] = False
+    elif mode == "toggle":
+        new_auto = not bool(ctrl.get("auto", True))
+        ctrl["auto"] = new_auto
+        if new_auto:
+            ctrl["manual_hold_until"] = 0
+    else:
+        print(f"Invalid auto mode: {mode}", file=sys.stderr)
+        return 1
+
+    save_control(ctrl)
+    prev = read_json(state_path(), {})
+    cached = sync_devices_with_config(cfg, prev.get("devices", [])) if isinstance(prev, dict) and prev.get("devices") else None
+    refresh_state_file(cfg, ctrl, devices=cached)
+    print(f"Auto mode: {'ON' if ctrl['auto'] else 'OFF'}")
+    return 0
+
+
+def cmd_device(identifier: str, action: str) -> int:
+    cfg = load_config()
+    ctrl = load_control()
+    dev = find_config_device(cfg, identifier)
+    if dev is None:
+        print(f"Device not found: {identifier}", file=sys.stderr)
+        return 1
+
+    ip = str(dev.get("ip", ""))
+    mac = str(dev.get("mac", "")).lower().strip()
+    dev_type = str(dev.get("type", "bulb"))
+    bulb_dimming = int(cfg.get("bulb_dimming", 80))
+
+    if action == "on":
+        target_on = True
+    elif action == "off":
+        target_on = False
+    elif action == "toggle":
+        pilot = wiz_get_pilot(ip) if ip else None
+        if pilot is None and recover_device_ips(cfg):
+            dev = find_config_device(cfg, mac) or dev
+            ip = str(dev.get("ip", ""))
+            pilot = wiz_get_pilot(ip) if ip else None
+        if pilot is None:
+            prev = read_json(state_path(), {})
+            prev_devs = sync_devices_with_config(cfg, prev.get("devices", [])) if isinstance(prev, dict) else []
+            for item in prev_devs:
+                if item["mac"] == mac:
+                    item["reachable"] = False
+                    item["on"] = False
+            refresh_state_file(cfg, ctrl, devices=prev_devs or None)
+            print(f"Device {dev.get('name', identifier)} is unreachable.", file=sys.stderr)
+            return 1
+        target_on = not bool(pilot.get("state", False))
+    else:
+        print(f"Invalid device action: {action}", file=sys.stderr)
+        return 1
+
+    ok = wiz_set_pilot(ip, dev_type, target_on, bulb_dimming) if ip else False
+    if not ok and recover_device_ips(cfg):
+        dev = find_config_device(cfg, mac) or dev
+        ip = str(dev.get("ip", ""))
+        ok = wiz_set_pilot(ip, dev_type, target_on, bulb_dimming) if ip else False
+
+    hold_min = float(cfg.get("manual_hold_minutes", 60))
+    ctrl["manual_hold_until"] = time.time() + hold_min * 60.0
+    save_control(ctrl)
+
+    prev = read_json(state_path(), {})
+    prev_devs = prev.get("devices", []) if isinstance(prev, dict) else []
+    if prev_devs:
+        statuses = sync_devices_with_config(cfg, prev_devs)
+        for item in statuses:
+            if item["mac"] == mac:
+                item["reachable"] = ok
+                item["on"] = target_on if ok else False
+    else:
+        statuses = query_devices(cfg)
+
+    refresh_state_file(cfg, ctrl, devices=statuses)
+    if not ok:
+        print(f"Failed to control {dev.get('name', identifier)}.", file=sys.stderr)
+        return 1
+    print(f"{dev.get('name', identifier)}: {'ON' if target_on else 'OFF'}")
+    return 0
+
+
+def cmd_rename(identifier: str, new_name: str) -> int:
+    cfg = load_config()
+    ctrl = load_control()
+    dev = find_config_device(cfg, identifier)
+    if dev is None:
+        print(f"Device not found: {identifier}", file=sys.stderr)
+        return 1
+
+    cleaned = "".join(ch for ch in new_name if ord(ch) >= 32 and ch not in "<>\x7f").strip()[:48]
+    if not cleaned:
+        print("Device name cannot be empty.", file=sys.stderr)
+        return 1
+
+    old_name = str(dev.get("name", ""))
+    dev["name"] = cleaned
+    atomic_write_json(config_path(), cfg)
+
+    prev = read_json(state_path(), {})
+    cached = sync_devices_with_config(cfg, prev.get("devices", [])) if isinstance(prev, dict) and prev.get("devices") else None
+    refresh_state_file(cfg, ctrl, devices=cached)
+    print(f"Renamed '{old_name}' -> '{cleaned}'")
+    return 0
+
+
+def cmd_sensitivity(on_below: float, off_above: float | None) -> int:
+    cfg = load_config()
+    ctrl = load_control()
+    clamped_on = max(5, min(250, int(round(on_below))))
+    if off_above is None:
+        clamped_off = clamped_on + 210
+    else:
+        clamped_off = max(clamped_on + 50, min(1000, int(round(off_above))))
+
+    cfg["on_below"] = clamped_on
+    cfg["off_above"] = clamped_off
+    atomic_write_json(config_path(), cfg)
+
+    prev = read_json(state_path(), {})
+    cached = sync_devices_with_config(cfg, prev.get("devices", [])) if isinstance(prev, dict) and prev.get("devices") else None
+    refresh_state_file(cfg, ctrl, devices=cached)
+    print(f"Sensitivity updated: on < {clamped_on} lx, off > {clamped_off} lx")
+    return 0
+
+
+def cmd_quiet(action: str, start: str | None = None, end: str | None = None) -> int:
+    cfg = load_config()
+    ctrl = load_control()
+    if action == "on":
+        cfg["quiet_hours_enabled"] = True
+    elif action == "off":
+        cfg["quiet_hours_enabled"] = False
+    elif action == "toggle":
+        cfg["quiet_hours_enabled"] = not bool(cfg.get("quiet_hours_enabled", False))
+    elif action == "set":
+        start_min = parse_hhmm(start or "")
+        end_min = parse_hhmm(end or "")
+        if start_min is None or end_min is None:
+            print("Invalid time format. Use HH:MM (24-hour), e.g. 23:00 07:00", file=sys.stderr)
+            return 1
+        cfg["quiet_hours_start"] = format_hhmm(start_min)
+        cfg["quiet_hours_end"] = format_hhmm(end_min)
+        cfg["quiet_hours_enabled"] = True
+    else:
+        print(f"Invalid quiet action: {action}", file=sys.stderr)
+        return 1
+
+    atomic_write_json(config_path(), cfg)
+    prev = read_json(state_path(), {})
+    cached = sync_devices_with_config(cfg, prev.get("devices", [])) if isinstance(prev, dict) and prev.get("devices") else None
+    refresh_state_file(cfg, ctrl, devices=cached)
+    status = "ON" if cfg["quiet_hours_enabled"] else "OFF"
+    print(f"Quiet hours: {status} ({cfg['quiet_hours_start']}–{cfg['quiet_hours_end']})")
+    return 0
+
+
+def cmd_status(as_json: bool) -> int:
+    cfg = load_config()
+    ctrl = load_control()
+    state = refresh_state_file(cfg, ctrl)
+    if as_json:
+        print(json.dumps(state, indent=2))
+        return 0
+
+    lux = state.get("lux")
+    est = state.get("ambient_estimate")
+    delta = state.get("light_delta", 0)
+    lux_str = f"{lux:.1f}" if isinstance(lux, (int, float)) else "n/a"
+    est_str = f"{est:.1f}" if isinstance(est, (int, float)) else "n/a"
+    mode = "ON" if state.get("auto") else "OFF"
+    paused = state.get("paused_reason") or "none"
+    print(f"Auto: {mode} (paused: {paused})")
+    qh_state = "ON" if state.get("quiet_hours_enabled") else "OFF"
+    print(f"Quiet hours: {qh_state} ({state.get('quiet_hours_start', '23:00')}–{state.get('quiet_hours_end', '07:00')})")
+    if state.get("manual_hold_until", 0) > time.time():
+        rem = int((state["manual_hold_until"] - time.time()) / 60) + 1
+        print(f"Manual hold: ~{rem}m remaining")
+    print(f"Lux: {lux_str} | Ambient estimate: {est_str} (delta: {delta:.1f}) | Thresholds: <{state.get('on_below')} / >{state.get('off_above')}")
+    if not state.get("devices"):
+        print("Devices: none configured")
+    else:
+        for d in state["devices"]:
+            st = ("ON" if d["on"] else "OFF") if d["reachable"] else "UNREACHABLE"
+            print(f"  - {d['name']} ({d['type']}): {st}")
+    return 0
+
+
+def cmd_lux() -> int:
+    try:
+        lux = read_lux()
+    except RuntimeError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    print(f"{lux:.2f}")
+    return 0
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def run_daemon() -> int:
+    stop_event = threading.Event()
+
+    def handle_signal(signum: int, _frame: Any) -> None:
+        log(f"Received signal {signum}, stopping daemon.")
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
+
+    cfg = load_config()
+    if not cfg.get("internal_monitor"):
+        mon = detect_internal_monitor()
+        if mon:
+            cfg["internal_monitor"] = mon
+    atomic_write_json(config_path(), cfg)
+    if not control_path().exists():
+        save_control(load_control())
+
+    prev_state = read_json(state_path(), {})
+    light_delta = float(prev_state.get("light_delta", 0.0)) if isinstance(prev_state, dict) else 0.0
+
+    samples: deque[float] = deque(maxlen=max(1, int(cfg.get("sustain_samples", 6))))
+    devices: list[dict[str, Any]] = query_devices(cfg) if cfg.get("devices") else []
+    last_device_refresh = time.monotonic()
+    lights_on = any(d.get("on", False) for d in devices if d.get("reachable", False))
+    turned_on_at: float | None = time.time() if lights_on else None
+    zone: str | None = None
+    pending_off = False
+    was_paused = False
+    last_daemon_updated = 0.0
+
+    log("wiz-ambient daemon started.")
+
+    while not stop_event.is_set():
+        now = time.time()
+        cfg = load_config()
+        ctrl = load_control()
+
+        # Adopt any CLI updates (device toggles or renames) made since our last write.
+        disk_state = read_json(state_path(), {})
+        if isinstance(disk_state, dict):
+            disk_updated = float(disk_state.get("updated", 0) or 0)
+            if disk_updated > last_daemon_updated and isinstance(disk_state.get("devices"), list):
+                devices = sync_devices_with_config(cfg, disk_state["devices"])
+                lights_on = any(d.get("on", False) for d in devices if d.get("reachable", False))
+            else:
+                devices = sync_devices_with_config(cfg, devices)
+        else:
+            devices = sync_devices_with_config(cfg, devices)
+
+        desired_maxlen = max(1, int(cfg.get("sustain_samples", 6)))
+        if samples.maxlen != desired_maxlen:
+            samples = deque(samples, maxlen=desired_maxlen)
+
+        poll_seconds = max(1.0, float(cfg.get("poll_seconds", 10)))
+        on_below = float(cfg.get("on_below", 40))
+        off_above = float(cfg.get("off_above", 250))
+        min_on_sec = max(0.0, float(cfg.get("min_on_minutes", 10)) * 60.0)
+
+        display_active, display_reason = check_internal_display_active(cfg)
+        if not display_active:
+            paused_reason = display_reason
+        elif not ctrl.get("auto", True):
+            paused_reason = "auto_off"
+        elif is_quiet_hours(cfg, now):
+            paused_reason = "quiet_hours"
+        elif now < float(ctrl.get("manual_hold_until", 0)):
+            paused_reason = "manual_hold"
+        else:
+            paused_reason = ""
+
+        # Refresh device status roughly once a minute (and also right when unpausing)
+        if cfg.get("devices") and (
+            (time.monotonic() - last_device_refresh) >= DEVICE_REFRESH_INTERVAL_SEC
+            or (was_paused and not paused_reason)
+        ):
+            devices = query_devices(cfg)
+            last_device_refresh = time.monotonic()
+            new_lights_on = any(d.get("on", False) for d in devices if d.get("reachable", False))
+            if new_lights_on and not lights_on:
+                turned_on_at = now
+            elif not new_lights_on:
+                turned_on_at = None
+            lights_on = new_lights_on
+
+        if not display_active:
+            # Clear lux buffer while lid is closed / display off so ~0 readings don't leak on wake.
+            samples.clear()
+            lux = None
+            ambient_estimate = None
+            zone = None
+            pending_off = False
+            was_paused = True
+            payload = build_state_payload(cfg, ctrl, lux, ambient_estimate, light_delta, devices, paused_reason, now)
+            atomic_write_json(state_path(), payload)
+            last_daemon_updated = float(payload["updated"])
+            stop_event.wait(poll_seconds)
+            continue
+
+        try:
+            lux = read_lux()
+            samples.append(lux)
+            median_lux = statistics.median(samples)
+        except RuntimeError as exc:
+            log(f"ALS read error: {exc}")
+            lux = None
+            median_lux = None
+
+        if median_lux is not None:
+            ambient_estimate = max(0.0, median_lux - light_delta) if lights_on else median_lux
+        else:
+            ambient_estimate = None
+
+        if paused_reason:
+            zone = None
+            pending_off = False
+            was_paused = True
+            payload = build_state_payload(cfg, ctrl, lux, ambient_estimate, light_delta, devices, paused_reason, now)
+            atomic_write_json(state_path(), payload)
+            last_daemon_updated = float(payload["updated"])
+            stop_event.wait(poll_seconds)
+            continue
+
+        if was_paused:
+            was_paused = False
+            log("Automation resumed.")
+
+        if ambient_estimate is not None and cfg.get("devices"):
+            if ambient_estimate < on_below:
+                new_zone = "dark"
+            elif ambient_estimate > off_above:
+                new_zone = "bright"
+            else:
+                new_zone = "middle"
+
+            if new_zone != zone:
+                log(f"Zone transition: {zone} -> {new_zone} (ambient_estimate={ambient_estimate:.1f}, median={median_lux:.1f}, delta={light_delta:.1f})")
+                zone = new_zone
+                if zone == "dark":
+                    pending_off = False
+                    if not lights_on:
+                        before_lux = lux if lux is not None else read_lux()
+                        log(f"Turning lights ON (before={before_lux:.1f} lux).")
+                        devices = set_enabled_devices(cfg, True)
+                        last_device_refresh = time.monotonic()
+                        lights_on = any(d.get("on", False) for d in devices if d.get("reachable", False))
+                        turned_on_at = time.time()
+                        if lights_on:
+                            stop_event.wait(5.0)
+                            if not stop_event.is_set():
+                                try:
+                                    after_lux = read_lux()
+                                    light_delta = max(0.0, after_lux - before_lux)
+                                    lux = after_lux
+                                    log(f"Measured light_delta={light_delta:.1f} lux (after={after_lux:.1f} lux).")
+                                except RuntimeError:
+                                    pass
+                elif zone == "bright":
+                    if lights_on:
+                        pending_off = True
+                else:
+                    pending_off = False
+
+            if pending_off and zone == "bright" and lights_on:
+                elapsed = (time.time() - turned_on_at) if turned_on_at is not None else min_on_sec
+                if elapsed >= min_on_sec:
+                    log(f"Turning lights OFF (ambient_estimate={ambient_estimate:.1f} > {off_above}).")
+                    devices = set_enabled_devices(cfg, False)
+                    last_device_refresh = time.monotonic()
+                    lights_on = any(d.get("on", False) for d in devices if d.get("reachable", False))
+                    if not lights_on:
+                        turned_on_at = None
+                    pending_off = False
+
+            ambient_estimate = max(0.0, median_lux - light_delta) if lights_on else median_lux
+
+        payload = build_state_payload(cfg, ctrl, lux, ambient_estimate, light_delta, devices, "", time.time())
+        atomic_write_json(state_path(), payload)
+        last_daemon_updated = float(payload["updated"])
+        stop_event.wait(poll_seconds)
+
+    log("wiz-ambient daemon exited.")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="wiz-ambient", description="Control WiZ lights via ambient light sensor.")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("discover", help="Discover WiZ devices on local network and update config.")
+    sub.add_parser("on", help="Turn all enabled devices on (starts manual hold).")
+    sub.add_parser("off", help="Turn all enabled devices off (starts manual hold).")
+    sub.add_parser("toggle", help="Toggle all enabled devices (starts manual hold).")
+
+    auto_p = sub.add_parser("auto", help="Control automatic ambient mode.")
+    auto_p.add_argument("mode", choices=["on", "off", "toggle"], help="Auto mode action.")
+
+    dev_p = sub.add_parser("device", help="Control a single WiZ device by MAC or name.")
+    dev_p.add_argument("id", help="Device MAC address or name.")
+    dev_p.add_argument("action", choices=["on", "off", "toggle"], help="Power action.")
+
+    ren_p = sub.add_parser("rename", help="Rename a configured WiZ device.")
+    ren_p.add_argument("id", help="Device MAC address or current name.")
+    ren_p.add_argument("name", help="New display name.")
+
+    sens_p = sub.add_parser("sensitivity", help="Set ambient light sensitivity thresholds.")
+    sens_p.add_argument("on_below", type=float, help="Turn lights on below this lux (5-250).")
+    sens_p.add_argument("--off-above", type=float, default=None, help="Optional turn-off lux threshold.")
+
+    quiet_p = sub.add_parser("quiet", help="Manage quiet hours (pause automation overnight).")
+    quiet_sub = quiet_p.add_subparsers(dest="quiet_action", required=True)
+    quiet_sub.add_parser("on", help="Enable quiet hours.")
+    quiet_sub.add_parser("off", help="Disable quiet hours.")
+    quiet_sub.add_parser("toggle", help="Toggle quiet hours.")
+    quiet_set = quiet_sub.add_parser("set", help="Set quiet hours window (24-hour HH:MM).")
+    quiet_set.add_argument("start", help="Start time (e.g. 23:00).")
+    quiet_set.add_argument("end", help="End time (e.g. 07:00).")
+
+    status_p = sub.add_parser("status", help="Show current automation and device status.")
+    status_p.add_argument("--json", action="store_true", help="Output raw JSON state.")
+
+    sub.add_parser("lux", help="Print current ambient light reading in lux.")
+    sub.add_parser("daemon", help="Run the ambient light automation daemon.")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if args.command == "discover":
+        return cmd_discover()
+    if args.command in ("on", "off", "toggle"):
+        return cmd_power(args.command)
+    if args.command == "auto":
+        return cmd_auto(args.mode)
+    if args.command == "device":
+        return cmd_device(args.id, args.action)
+    if args.command == "rename":
+        return cmd_rename(args.id, args.name)
+    if args.command == "sensitivity":
+        return cmd_sensitivity(args.on_below, args.off_above)
+    if args.command == "quiet":
+        return cmd_quiet(args.quiet_action, getattr(args, "start", None), getattr(args, "end", None))
+    if args.command == "status":
+        return cmd_status(args.json)
+    if args.command == "lux":
+        return cmd_lux()
+    if args.command == "daemon":
+        return run_daemon()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,6 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+config.json
+state.json
+control.json

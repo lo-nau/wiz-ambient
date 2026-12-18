@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "lo.wiz-ambient",
+  "name": "WiZ Ambient",
+  "version": "1.0.0",
+  "author": "lo-nau",
+  "description": "Monitor ambient lux and control WiZ lights",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "WiZ Ambient",
+    "description": "Monitor ambient lux and control WiZ lights",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "devices": [
+    {
+      "name": "Lounge Light",
+      "mac": "000000000001",
+      "ip": "192.168.1.50",
+      "type": "bulb",
+      "enabled": true
+    },
+    {
+      "name": "Plug",
+      "mac": "000000000002",
+      "ip": "192.168.1.52",
+      "type": "plug",
+      "enabled": true
+    },
+    {
+      "name": "Bedroom Light",
+      "mac": "000000000003",
+      "ip": "192.168.1.67",
+      "type": "bulb",
+      "enabled": true
+    }
+  ],
+  "on_below": 40,
+  "off_above": 250,
+  "poll_seconds": 10,
+  "sustain_samples": 6,
+  "min_on_minutes": 10,
+  "manual_hold_minutes": 60,
+  "bulb_dimming": 80,
+  "internal_monitor": "eDP-1",
+  "quiet_hours_enabled": true,
+  "quiet_hours_start": "23:00",
+  "quiet_hours_end": "07:00"
+}
